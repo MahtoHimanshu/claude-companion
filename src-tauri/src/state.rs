@@ -8,6 +8,26 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::oneshot;
 
+/// The coding agent a session runs: Claude Code or OpenAI's Codex CLI.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Agent {
+    #[default]
+    Claude,
+    Codex,
+}
+
+impl Agent {
+    /// The hook script's first argument names the agent; Claude Code's hooks pass none.
+    pub fn from_hook(name: Option<&str>) -> Agent {
+        if name == Some("codex") {
+            Agent::Codex
+        } else {
+            Agent::Claude
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
@@ -32,6 +52,7 @@ impl Status {
 /// Where a session's terminal lives, captured from the hook process environment.
 #[derive(Clone, Default, Debug)]
 pub struct Terminal {
+    /// The agent's own process in the tab: `claude`, or the Codex TUI.
     pub claude_pid: Option<u32>,
     /// For a background session shown in a tab, the interactive Claude process
     /// in that tab. The tty and app below are that tab's, not the session's own.
@@ -45,6 +66,7 @@ pub struct Terminal {
 #[derive(Clone, Debug)]
 pub struct Session {
     pub id: String,
+    pub agent: Agent,
     pub cwd: String,
     /// Claude Code's session title, when known.
     pub name: Option<String>,
@@ -62,6 +84,12 @@ pub struct Session {
     pub injected: bool,
     /// When a hook last reported this session (epoch ms).
     pub last_seen: u64,
+    /// When we last looked for the session's process (epoch ms), so a session
+    /// we can't place isn't looked up again on every hook.
+    pub resolved_at: u64,
+    /// Known not to be a headless run. Codex says so only in its transcript,
+    /// which may not exist yet when the first hooks arrive.
+    pub interactive: bool,
     pub terminal: Terminal,
 }
 
@@ -83,11 +111,12 @@ pub enum Decision {
 pub struct PendingView {
     pub id: u64,
     /// "permission": a hooked request, held until Allow/Deny/Go to terminal.
-    /// "question": AskUserQuestion, answered in the terminal.
-    /// "prompt": a terminal prompt we can only point at (no hook involved).
+    /// "question": AskUserQuestion (Codex: request_user_input), answered in the terminal.
+    /// "prompt": a Claude Code terminal prompt we can only point at (no hook involved).
     /// "done": a task just finished; closes itself after `timeout_secs`.
     pub kind: &'static str,
     pub session_id: String,
+    pub agent: Agent,
     pub project: String,
     /// Claude Code's session title, if it has one.
     pub session_name: Option<String>,

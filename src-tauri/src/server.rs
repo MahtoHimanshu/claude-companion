@@ -1,9 +1,11 @@
-//! Local HTTP endpoint that the Claude Code hook script posts every event to.
+//! Local HTTP endpoint that the hook script posts every Claude Code and Codex
+//! event to.
 //!
 //! Lifecycle events update session status and return immediately. A
 //! `PermissionRequest` holds the request open until the user answers in the
-//! popup, then replies with the decision JSON Claude Code expects. An empty
-//! reply means "no decision", so Claude Code shows its normal terminal prompt.
+//! popup, then replies with the decision JSON the agent expects (Claude Code
+//! and Codex use the same shape). An empty reply means "no decision", so the
+//! agent shows its normal terminal prompt.
 
 use std::time::Duration;
 
@@ -20,10 +22,12 @@ use tokio::sync::oneshot;
 
 use crate::discover;
 use crate::focus;
-use crate::state::{now_ms, project_name, AppState, Decision, Pending, PendingView, Session, Status, Terminal};
+use crate::state::{now_ms, project_name, Agent, AppState, Decision, Pending, PendingView, Session, Status, Terminal};
 use crate::ui;
 
 pub const PORT: u16 = 47823;
+/// How often to look again for the process of a session we couldn't place.
+const RESOLVE_RETRY_MS: u64 = 15_000;
 /// How long the popup waits before handing the prompt back to the terminal.
 /// Must stay below the hook's curl --max-time and Claude Code's hook timeout.
 pub const PROMPT_TIMEOUT_SECS: u64 = 540;
@@ -58,6 +62,7 @@ async fn sessions(State(app): State<AppHandle>) -> Json<Value> {
         "popup": popup,
         "sessions": inner.sessions.iter().map(|s| json!({
             "id": s.id,
+            "agent": s.agent,
             "cwd": s.cwd,
             "status": s.status,
             "claude_pid": s.terminal.claude_pid,
@@ -81,6 +86,7 @@ async fn hook(State(app): State<AppHandle>, headers: HeaderMap, body: String) ->
     // Browsers can't send this custom header cross-origin without a preflight we
     // never answer, so web pages can't spam popups through this port.
     let pid = header(&headers, "x-cc-pid").ok_or(StatusCode::FORBIDDEN)?;
+    let agent = Agent::from_hook(header(&headers, "x-cc-agent").as_deref());
     let event: Value = serde_json::from_str(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
 
     let name = str_field(&event, "hook_event_name");
@@ -100,7 +106,15 @@ async fn hook(State(app): State<AppHandle>, headers: HeaderMap, body: String) ->
         return Ok(empty());
     }
 
-    if !track_session(&app, &session_id, &cwd, &headers, pid) {
+    // Shells out (ps, lsof) and reads files: keep it off the async workers.
+    let tracked = {
+        let (app, session_id, cwd) = (app.clone(), session_id.clone(), cwd.clone());
+        let transcript = str_field(&event, "transcript_path");
+        tokio::task::spawn_blocking(move || track_session(&app, agent, &session_id, &cwd, &transcript, &headers, pid))
+            .await
+            .unwrap_or(true)
+    };
+    if !tracked {
         return Ok(empty());
     }
     // Notification fires when the terminal shows its own prompt, so it doesn't count.
@@ -110,10 +124,13 @@ async fn hook(State(app): State<AppHandle>, headers: HeaderMap, body: String) ->
 
     let tool_name = str_field(&event, "tool_name");
     let tool_input = event.get("tool_input").cloned().unwrap_or(Value::Null);
-    let asking = name == "PreToolUse" && tool_name == "AskUserQuestion";
+    let asking = name == "PreToolUse" && is_question(&tool_name);
 
     let status = match name.as_str() {
-        "SessionStart" => Some(Status::Idle),
+        // Compaction can happen mid-turn; the session carries on working.
+        "SessionStart" if str_field(&event, "source") == "compact" => None,
+        // Codex's Interrupt: you stopped the turn (Esc).
+        "SessionStart" | "Interrupt" => Some(Status::Idle),
         "Stop" => Some(Status::Done),
         "PreToolUse" if asking => Some(Status::Waiting),
         "UserPromptSubmit" | "PreToolUse" | "PostToolUse" => Some(Status::Working),
@@ -129,8 +146,8 @@ async fn hook(State(app): State<AppHandle>, headers: HeaderMap, body: String) ->
         let prompt = str_field(&event, "prompt");
         let state = app.state::<AppState>();
         let mut inner = state.0.lock().unwrap();
-        // Claude Code also submits things like <task-notification> when a
-        // background task reports back; those aren't what you asked for.
+        // The agent also submits things like Claude Code's <task-notification> when
+        // a background task reports back; those aren't what you asked for.
         if let Some(s) = inner.session_mut(&session_id) {
             s.injected = prompt.starts_with('<');
             if !prompt.is_empty() && !s.injected {
@@ -158,7 +175,7 @@ async fn hook(State(app): State<AppHandle>, headers: HeaderMap, body: String) ->
         }
         return Ok(empty());
     }
-    if name != "PermissionRequest" || tool_name == "AskUserQuestion" {
+    if name != "PermissionRequest" || is_question(&tool_name) {
         return Ok(empty());
     }
 
@@ -184,17 +201,32 @@ async fn hook(State(app): State<AppHandle>, headers: HeaderMap, body: String) ->
             Ok(Json(permission_output(json!({ "behavior": "allow" }))).into_response())
         }
         Some(Decision::Deny) => {
-            set_status(&app, &session_id, Status::Idle);
-            Ok(Json(permission_output(json!({
-                "behavior": "deny",
-                "message": "The user denied this request from Claude Companion.",
-                "interrupt": true
-            })))
-            .into_response())
+            // Claude stops, as when you answer "No" in its terminal prompt; Codex carries on.
+            let status = if agent == Agent::Claude { Status::Idle } else { Status::Working };
+            set_status(&app, &session_id, status);
+            Ok(Json(permission_output(deny(agent))).into_response())
         }
         // Go to terminal, or timed out: no decision, so the terminal prompt appears.
         Some(Decision::Terminal) | None => Ok(empty()),
     }
+}
+
+/// Claude Code's AskUserQuestion, or Codex's request_user_input.
+fn is_question(tool_name: &str) -> bool {
+    matches!(tool_name, "AskUserQuestion" | "request_user_input")
+}
+
+/// A Deny decision. Codex reserves `interrupt` and fails closed on a decision
+/// that sets it, so only Claude Code is told to stop.
+fn deny(agent: Agent) -> Value {
+    let mut decision = json!({
+        "behavior": "deny",
+        "message": "The user denied this request from Claude Companion."
+    });
+    if agent == Agent::Claude {
+        decision["interrupt"] = json!(true);
+    }
+    decision
 }
 
 fn permission_output(decision: Value) -> Value {
@@ -280,12 +312,12 @@ pub fn add_pending(
     let state = app.state::<AppState>();
     let mut inner = state.0.lock().unwrap();
     let id = inner.next_id();
-    let (session_name, terminal_app, can_answer) = inner
+    let (agent, session_name, terminal_app, can_answer) = inner
         .session(session_id)
         .map(|s| {
             let at_permission_menu = s.waiting_for.as_deref() == Some("permission prompt");
             let can_answer = kind == "prompt" && at_permission_menu && focus::can_type_answers(&s.terminal);
-            (s.name.clone(), focus::app_name(&s.terminal), can_answer)
+            (s.agent, s.name.clone(), focus::app_name(&s.terminal), can_answer)
         })
         .unwrap_or_default();
     if reply.is_some() {
@@ -297,6 +329,7 @@ pub fn add_pending(
             id,
             kind,
             session_id: session_id.to_string(),
+            agent,
             project: project_name(cwd),
             session_name,
             terminal_app,
@@ -314,66 +347,160 @@ pub fn add_pending(
     id
 }
 
-/// Records the session a hook came from. Returns false for a headless `claude -p`
-/// run, which has no tab to point at and whose events are ignored.
-fn track_session(app: &AppHandle, session_id: &str, cwd: &str, headers: &HeaderMap, pid: String) -> bool {
+/// Records the session a hook came from. Returns false for a headless run
+/// (`claude -p`, `codex exec`), which has no tab to point at and whose events are ignored.
+fn track_session(
+    app: &AppHandle,
+    agent: Agent,
+    session_id: &str,
+    cwd: &str,
+    transcript: &str,
+    headers: &HeaderMap,
+    pid: String,
+) -> bool {
     let state = app.state::<AppState>();
-    let needs_resolve = {
+    let (needs_resolve, interactive, launch_dir, taken) = {
         let mut inner = state.0.lock().unwrap();
-        match inner.session_mut(session_id) {
-            // Keep the launch directory; the hook's cwd follows wherever Claude cd'd to.
+        let now = now_ms();
+        let (needs_resolve, interactive) = match inner.session_mut(session_id) {
             Some(s) => {
-                s.last_seen = now_ms();
-                s.terminal.claude_pid.is_none()
+                s.last_seen = now;
+                let due = s.terminal.claude_pid.is_none() && now.saturating_sub(s.resolved_at) >= RESOLVE_RETRY_MS;
+                if due {
+                    s.resolved_at = now;
+                }
+                (due, s.interactive)
             }
             None => {
                 inner.sessions.push(Session {
                     id: session_id.to_string(),
+                    agent,
                     cwd: cwd.to_string(),
                     name: None,
                     quiet: false,
                     waiting_for: None,
                     last_prompt: None,
                     injected: false,
-                    last_seen: now_ms(),
+                    last_seen: now,
+                    resolved_at: now,
+                    // Claude Code's headless runs show in their process; Codex's in their transcript.
+                    interactive: agent == Agent::Claude,
                     status: Status::Idle,
-                    since: now_ms(),
-                    terminal: Terminal {
-                        term_program: header(headers, "x-cc-term").unwrap_or_default(),
-                        bundle_id: header(headers, "x-cc-bundle").unwrap_or_default(),
-                        iterm_session: header(headers, "x-cc-iterm").unwrap_or_default(),
-                        ..Default::default()
+                    since: now,
+                    terminal: match agent {
+                        Agent::Claude => Terminal {
+                            term_program: header(headers, "x-cc-term").unwrap_or_default(),
+                            bundle_id: header(headers, "x-cc-bundle").unwrap_or_default(),
+                            iterm_session: header(headers, "x-cc-iterm").unwrap_or_default(),
+                            ..Default::default()
+                        },
+                        // Codex's hooks usually run in its background server, whose
+                        // environment is some other tab's (or none): read the TUI's instead.
+                        Agent::Codex => Terminal::default(),
                     },
                 });
-                true
+                (true, agent == Agent::Claude)
             }
-        }
+        };
+        // Keep the launch directory; the hook's cwd follows wherever the agent cd'd to.
+        let launch_dir = inner.session(session_id).map(|s| s.cwd.clone()).unwrap_or_default();
+        let taken: Vec<u32> = inner
+            .sessions
+            .iter()
+            .filter(|s| s.id != session_id)
+            .filter_map(|s| s.terminal.claude_pid)
+            .collect();
+        (needs_resolve, interactive, launch_dir, taken)
     };
+
+    // Codex says what started a thread only in its transcript, which appears
+    // once the first turn gets going.
+    let meta = (agent == Agent::Codex && (!interactive || needs_resolve))
+        .then(|| discover::codex_session_meta(transcript))
+        .flatten();
+    if !interactive {
+        let mut inner = state.0.lock().unwrap();
+        match &meta {
+            Some(meta) if discover::is_headless_meta(meta) => {
+                inner.sessions.retain(|s| s.id != session_id);
+                return false;
+            }
+            Some(_) => {
+                if let Some(s) = inner.session_mut(session_id) {
+                    s.interactive = true;
+                }
+            }
+            None => {}
+        }
+    }
     if !needs_resolve {
         return true;
     }
-    let Ok(pid) = pid.trim().parse::<u32>() else { return true };
-    let Some((claude_pid, tty)) = focus::resolve_claude_process(pid) else { return true };
-    let headless = discover::is_headless(claude_pid);
+    let from_tui = meta.as_ref().map(discover::is_tui_meta);
+    let place = match pid.trim().parse::<u32>() {
+        Ok(pid) => locate(agent, pid, session_id, &launch_dir, &taken, from_tui),
+        Err(_) => Place::Unknown,
+    };
+    let (agent_pid, tty, terminal) = match place {
+        Place::Process { pid, tty, terminal } => (pid, tty, terminal),
+        Place::Unknown => return true,
+        Place::Headless => {
+            state.0.lock().unwrap().sessions.retain(|s| s.id != session_id);
+            return false;
+        }
+    };
     let mut inner = state.0.lock().unwrap();
-    if headless {
-        inner.sessions.retain(|s| s.id != session_id);
-        return false;
-    }
-    // After /clear the same process carries on under a new id: this entry replaces the old one.
+    // After /clear (or /new in a Codex TUI) the same process carries on under a
+    // new id: this entry replaces the old one.
     let old: Vec<String> = inner
         .sessions
         .iter()
-        .filter(|s| s.id != session_id && s.terminal.claude_pid == Some(claude_pid))
+        .filter(|s| s.id != session_id && s.terminal.claude_pid == Some(agent_pid))
         .map(|s| s.id.clone())
         .collect();
     inner.sessions.retain(|s| !old.contains(&s.id));
     inner.pending.retain(|p| !old.contains(&p.view.session_id));
     if let Some(s) = inner.session_mut(session_id) {
-        s.terminal.claude_pid = Some(claude_pid);
+        if let Some(terminal) = terminal {
+            s.terminal = terminal;
+        }
+        s.terminal.claude_pid = Some(agent_pid);
         s.terminal.tty = tty;
     }
     true
+}
+
+/// Where a hook's session runs.
+enum Place {
+    /// The agent's process in the tab, with the tab's details when the hook's
+    /// own headers can't be trusted for them.
+    Process { pid: u32, tty: Option<String>, terminal: Option<Terminal> },
+    /// A headless `claude -p` run.
+    Headless,
+    Unknown,
+}
+
+/// Finds the process a session runs in, starting from the hook script's parent.
+/// `from_tui` says whether a Codex thread was started from the Codex TUI, once its transcript does.
+fn locate(agent: Agent, hook_pid: u32, session_id: &str, cwd: &str, taken: &[u32], from_tui: Option<bool>) -> Place {
+    let Some((pid, tty)) = focus::resolve_claude_process(hook_pid) else { return Place::Unknown };
+    let codex_tui = |pid: u32| {
+        let terminal = focus::process_terminal(pid);
+        Place::Process { pid, tty: terminal.tty.clone(), terminal: Some(terminal) }
+    };
+    match agent {
+        Agent::Claude if discover::is_headless(pid) => Place::Headless,
+        Agent::Claude => Place::Process { pid, tty, terminal: None },
+        // One background server runs the threads of every Codex TUI (and of its
+        // IDE extension and desktop app), so the hook came from there rather than
+        // from the tab: work out which TUI it is.
+        Agent::Codex if focus::is_codex_server(pid) => match from_tui {
+            Some(false) => Place::Unknown,
+            _ => focus::find_codex_tui(session_id, cwd, taken, from_tui == Some(true)).map_or(Place::Unknown, codex_tui),
+        },
+        // A Codex TUI running its own server (`codex exec` too, until its transcript gives it away).
+        Agent::Codex => codex_tui(pid),
+    }
 }
 
 /// Any further activity means whatever the terminal was asking got answered.
@@ -432,4 +559,19 @@ fn header(headers: &HeaderMap, name: &str) -> Option<String> {
 
 fn str_field(v: &Value, key: &str) -> String {
     v.get(key).and_then(Value::as_str).unwrap_or_default().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_claude_is_told_to_stop_on_deny() {
+        assert_eq!(deny(Agent::Claude)["interrupt"], true);
+        // Codex fails closed on `interrupt` and its other reserved decision keys.
+        let codex = deny(Agent::Codex);
+        let keys: Vec<&String> = codex.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["behavior", "message"]);
+        assert_eq!(permission_output(codex)["hookSpecificOutput"]["decision"]["behavior"], "deny");
+    }
 }

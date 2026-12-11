@@ -1,5 +1,8 @@
-//! Bringing a Claude Code session's terminal tab to the front.
+//! Bringing a Claude Code or Codex session's terminal tab to the front.
 
+#[cfg(unix)]
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -42,6 +45,118 @@ pub fn resolve_claude_process(mut pid: u32) -> Option<(u32, Option<String>)> {
 #[cfg(not(unix))]
 pub fn resolve_claude_process(pid: u32) -> Option<(u32, Option<String>)> {
     Some((pid, None))
+}
+
+/// Whether `pid` is Codex's background server (`codex app-server`). One server
+/// runs the threads of every Codex TUI, so its hooks don't say which tab they're from.
+#[cfg(unix)]
+pub fn is_codex_server(pid: u32) -> bool {
+    Command::new("ps")
+        .args(["-o", "args=", "-p", &pid.to_string()])
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().any(|a| a == "app-server"))
+}
+
+#[cfg(not(unix))]
+pub fn is_codex_server(_pid: u32) -> bool {
+    false
+}
+
+/// A running Codex TUI: the `codex` you started in a terminal tab.
+#[derive(Debug)]
+pub struct CodexTui {
+    pub pid: u32,
+    /// Its command line, e.g. "codex resume 01a25fb4-...".
+    pub args: String,
+    pub cwd: PathBuf,
+}
+
+/// Finds the Codex TUI showing a thread that its background server reported:
+/// see `pick_codex_tui`.
+#[cfg(unix)]
+pub fn find_codex_tui(session_id: &str, cwd: &str, taken: &[u32], from_tui: bool) -> Option<u32> {
+    let cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| PathBuf::from(cwd));
+    pick_codex_tui(&codex_tuis(), session_id, &cwd, taken, from_tui)
+}
+
+#[cfg(not(unix))]
+pub fn find_codex_tui(_session_id: &str, _cwd: &str, _taken: &[u32], _from_tui: bool) -> Option<u32> {
+    None
+}
+
+/// Every Codex TUI: a `codex` process with a terminal (the server has none).
+#[cfg(unix)]
+fn codex_tuis() -> Vec<CodexTui> {
+    let run = |cmd: &str, args: &[&str]| {
+        Command::new(cmd).args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
+    };
+    let pids: Vec<String> = run("ps", &["-A", "-o", "pid=,tty=,comm="])
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            let (pid, tty) = (f.next()?, f.next()?);
+            let comm = f.collect::<Vec<_>>().join(" ");
+            (!tty.starts_with('?') && comm.rsplit('/').next() == Some("codex")).then(|| pid.to_string())
+        })
+        .collect();
+    if pids.is_empty() {
+        return vec![];
+    }
+    let list = pids.join(",");
+    let args: HashMap<String, String> = run("ps", &["-o", "pid=,args=", "-p", &list])
+        .lines()
+        .filter_map(|l| {
+            let (pid, args) = l.trim_start().split_once(' ')?;
+            Some((pid.to_string(), args.trim().to_string()))
+        })
+        .collect();
+    let mut cwds = lsof_cwds(&run("lsof", &["-a", "-d", "cwd", "-Fn", "-p", &list]));
+    pids.into_iter()
+        .filter_map(|pid| {
+            Some(CodexTui {
+                args: args.get(&pid).cloned().unwrap_or_default(),
+                cwd: cwds.remove(&pid).unwrap_or_default(),
+                pid: pid.parse().ok()?,
+            })
+        })
+        .collect()
+}
+
+/// Each process's working directory from `lsof -d cwd -Fn`, which prints
+/// "p<pid>", "fcwd" and "n<path>" lines per process.
+fn lsof_cwds(out: &str) -> std::collections::HashMap<String, PathBuf> {
+    let mut cwds = std::collections::HashMap::new();
+    let mut current = None;
+    for line in out.lines() {
+        if let Some(pid) = line.strip_prefix('p') {
+            current = Some(pid.to_string());
+        } else if let Some(path) = line.strip_prefix('n') {
+            if let Some(pid) = current.take() {
+                cwds.insert(pid, PathBuf::from(path));
+            }
+        }
+    }
+    cwds
+}
+
+/// Which TUI a thread is in: the one started as `codex resume <thread id>`, or
+/// else the only one in the thread's directory without a session of its own
+/// (`taken` holds the processes other sessions are in). When that directory has
+/// a single TUI that already has a session, the TUI moved on to this thread
+/// (`/new`, `/resume`), but only if the thread is known to come `from_tui`:
+/// Codex's IDE extension and desktop app use the same server. Anything else is
+/// too ambiguous to guess, and the session goes without a tab.
+pub fn pick_codex_tui(tuis: &[CodexTui], session_id: &str, cwd: &Path, taken: &[u32], from_tui: bool) -> Option<u32> {
+    if let Some(t) = tuis.iter().find(|t| t.args.split_whitespace().any(|a| a == session_id)) {
+        return Some(t.pid);
+    }
+    let here: Vec<u32> = tuis.iter().filter(|t| t.cwd == cwd).map(|t| t.pid).collect();
+    let free: Vec<u32> = here.iter().copied().filter(|p| !taken.contains(p)).collect();
+    match (free.as_slice(), here.as_slice()) {
+        ([pid], _) => Some(*pid),
+        ([], [pid]) if from_tui => Some(*pid),
+        _ => None,
+    }
 }
 
 #[cfg(unix)]
@@ -445,6 +560,40 @@ mod tests {
         assert_eq!(app_ttys(&procs, 22), vec!["/dev/ttys004"]);
     }
 
+    fn tui(pid: u32, args: &str, cwd: &str) -> CodexTui {
+        CodexTui { pid, args: args.into(), cwd: cwd.into() }
+    }
+
+    #[test]
+    fn reads_working_directories_from_lsof() {
+        let cwds = lsof_cwds("p10\nfcwd\nn/repo\np11\nfcwd\nn/other dir\n");
+        assert_eq!(cwds["10"], PathBuf::from("/repo"));
+        assert_eq!(cwds["11"], PathBuf::from("/other dir"));
+    }
+
+    #[test]
+    fn finds_the_codex_tui_resuming_a_thread() {
+        let tuis = [tui(10, "codex", "/repo"), tui(11, "codex resume 01a2-thread", "/elsewhere")];
+        assert_eq!(pick_codex_tui(&tuis, "01a2-thread", Path::new("/repo"), &[], false), Some(11));
+    }
+
+    #[test]
+    fn finds_the_only_free_codex_tui_in_the_directory() {
+        let tuis = [tui(10, "codex", "/repo"), tui(11, "codex", "/repo"), tui(12, "codex", "/other")];
+        let pick = |cwd: &str, taken: &[u32], from_tui| pick_codex_tui(&tuis, "new", Path::new(cwd), taken, from_tui);
+        // 10 already has a session, so a new thread in /repo is 11's.
+        assert_eq!(pick("/repo", &[10], false), Some(11));
+        // Both free: can't tell.
+        assert_eq!(pick("/repo", &[], true), None);
+        // Both taken: one of them moved on to a new thread, but which?
+        assert_eq!(pick("/repo", &[10, 11], true), None);
+        // A lone TUI with a session moved on to this thread...
+        assert_eq!(pick("/other", &[12], true), Some(12));
+        // ...unless the thread might be from Codex's IDE extension or app.
+        assert_eq!(pick("/other", &[12], false), None);
+        assert_eq!(pick("/nowhere", &[], true), None);
+    }
+
     #[test]
     fn types_nothing_without_a_menu() {
         let screen = "⏺ I ran touch allowed.txt.\n❯ \n  ⏸ manual mode on";
@@ -452,3 +601,4 @@ mod tests {
         assert_eq!(prompt_option(screen, Answer::Deny), None);
     }
 }
+

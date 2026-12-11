@@ -64,11 +64,12 @@ function render() {
   const question = req.kind === "question";
   const done = req.kind === "done";
   const app = req.terminal_app || "terminal";
+  const codex = req.agent === "codex";
 
   $("mascot").src = done ? "ghost-done.svg" : question ? "ghost-question.svg" : "ghost-permission.svg";
-  $("eyebrow").textContent = done ? "Task finished" : question ? "Claude has a question" : "Permission needed";
+  $("eyebrow").textContent = done ? "Task finished" : question ? `${codex ? "Codex" : "Claude"} has a question` : "Permission needed";
   $("title").textContent = req.project;
-  $("meta").textContent = [req.terminal_app, req.session_name].filter(Boolean).join(" · ") || req.cwd;
+  $("meta").textContent = [codex && "Codex", req.terminal_app, req.session_name].filter(Boolean).join(" · ") || req.cwd;
   $("counter").textContent = pending.length > 1 ? `1 / ${pending.length}` : "";
 
   const view = done ? describeDone(req.tool_input) : question ? describeQuestion(req.tool_input) : describeTool(req);
@@ -223,6 +224,18 @@ function describeTool({ tool_name: name, tool_input, cwd }) {
       return { chip: "Search", icon: "globe", target: esc(input.query) };
     case "ExitPlanMode":
       return { chip: "Plan", icon: "list", body: codeBlock(input.plan), note: "Claude wants to start on this plan." };
+    // Codex
+    case "apply_patch":
+      return describePatch(input.command, cwd);
+    case "write_stdin":
+      return { chip: "Input", icon: "terminal", body: codeBlock(input.chars), note: "Codex wants to type into a running command." };
+    case "request_permissions":
+      return {
+        chip: "Permissions",
+        icon: "tool",
+        body: input.permissions ? codeBlock(JSON.stringify(input.permissions, null, 2)) : "",
+        note: input.reason,
+      };
     default:
       return {
         chip: toolLabel(name),
@@ -230,6 +243,46 @@ function describeTool({ tool_name: name, tool_input, cwd }) {
         body: Object.keys(input).length ? codeBlock(JSON.stringify(input, null, 2)) : "",
       };
   }
+}
+
+/**
+ * Codex edits files with one patch:
+ *   *** Begin Patch
+ *   *** Update File: src/app.ts
+ *   @@ function main
+ *   -old line
+ *   +new line
+ *   *** End Patch
+ * Shows the first file's changes, and how many other files it touches.
+ */
+function describePatch(patch, cwd) {
+  const files = [];
+  for (const line of String(patch ?? "").split("\n")) {
+    const file = /^\*\*\* (Add|Update|Delete) File: (.+)$/.exec(line);
+    if (file) files.push({ op: file[1], path: file[2].trim(), lines: [] });
+    // Context lines start with a space, so an empty line is just the patch's trailing newline.
+    else if (files.length && line !== "" && !line.startsWith("*** ")) files.at(-1).lines.push(line);
+  }
+  const first = files[0];
+  if (!first) return { chip: "Patch", icon: "edit", body: codeBlock(patch) };
+  const others = files.length - 1;
+  return {
+    chip: { Add: "Write", Update: "Edit", Delete: "Delete" }[first.op],
+    icon: first.op === "Add" ? "file" : "edit",
+    target: pathHtml(first.path, cwd) + (others ? ` <span class="dir">+${others} more file${others > 1 ? "s" : ""}</span>` : ""),
+    body: first.lines.length ? patchBlock(first.lines) : "",
+  };
+}
+
+function patchBlock(patchLines) {
+  const { lines, more } = clip(patchLines);
+  const line = (l) => {
+    if (l.startsWith("+")) return `<span class="line add">+ ${esc(l.slice(1))}</span>`;
+    if (l.startsWith("-")) return `<span class="line del">− ${esc(l.slice(1))}</span>`;
+    if (l.startsWith("@@")) return `<span class="line more">${esc(l)}</span>`;
+    return `<span class="line">  ${esc(l.slice(1))}</span>`;
+  };
+  return "<pre>" + lines.map(line).join("") + (more ? `<span class="line more">  … ${more} more</span>` : "") + "</pre>";
 }
 
 function describeQuestion(input) {

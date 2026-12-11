@@ -16,7 +16,7 @@ use crate::focus;
 use crate::hooks_install;
 use crate::login;
 use crate::placement;
-use crate::state::{now_ms, AppState, PendingView, Status};
+use crate::state::{now_ms, Agent, AppState, PendingView, Status};
 
 const TRAY_ID: &str = "main";
 const PROMPT_WINDOW: &str = "prompt";
@@ -247,6 +247,11 @@ fn build_menu(app: &AppHandle) -> tauri::Result<(Menu<tauri::Wry>, bool)> {
         (inner.sessions.clone(), inner.attention())
     };
     let installed = HOOKS_INSTALLED.load(Ordering::Relaxed);
+    let hooks_item = if installed {
+        ("uninstall", format!("Remove {} hooks", hooks_install::agents_label()))
+    } else {
+        ("install", format!("Install {} hooks", hooks_install::agents_label()))
+    };
     let at_login = login::is_enabled(app);
     let moved = placement::has_user_position();
     let error = LAST_ERROR.lock().unwrap().clone();
@@ -262,12 +267,17 @@ fn build_menu(app: &AppHandle) -> tauri::Result<(Menu<tauri::Wry>, bool)> {
             };
             // Naming the app helps find sessions left running in an IDE tab.
             let app = focus::app_name(&s.terminal);
-            let place = if app.is_empty() { String::new() } else { format!(" · {app}") };
+            let place: String = [(s.agent == Agent::Codex).then_some("Codex"), (!app.is_empty()).then_some(app.as_str())]
+                .into_iter()
+                .flatten()
+                .map(|part| format!(" · {part}"))
+                .collect();
             (s.id.clone(), format!("{dot}  {}{place}: {}", s.display_name(), s.status.label()))
         })
         .collect();
     let signature = format!(
-        "{pending}|{installed}|{at_login}|{moved}|{error:?}|{}",
+        "{pending}|{}|{at_login}|{moved}|{error:?}|{}",
+        hooks_item.1,
         items.iter().map(|(id, label)| format!("{id}:{label}")).collect::<Vec<_>>().join(",")
     );
     let changed = {
@@ -279,7 +289,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<(Menu<tauri::Wry>, bool)> {
 
     let menu = Menu::new(app)?;
     if sessions.is_empty() {
-        menu.append(&MenuItem::with_id(app, "none", "No Claude sessions", false, None::<&str>)?)?;
+        menu.append(&MenuItem::with_id(app, "none", "No sessions", false, None::<&str>)?)?;
     }
     for (id, label) in items {
         menu.append(&MenuItem::with_id(app, format!("focus:{id}"), label, true, None::<&str>)?)?;
@@ -289,11 +299,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<(Menu<tauri::Wry>, bool)> {
         let label = format!("Show {pending} pending request(s)");
         menu.append(&MenuItem::with_id(app, "show-pending", label, true, None::<&str>)?)?;
     }
-    if installed {
-        menu.append(&MenuItem::with_id(app, "uninstall", "Remove Claude Code hooks", true, None::<&str>)?)?;
-    } else {
-        menu.append(&MenuItem::with_id(app, "install", "Install Claude Code hooks", true, None::<&str>)?)?;
-    }
+    menu.append(&MenuItem::with_id(app, hooks_item.0, hooks_item.1, true, None::<&str>)?)?;
     if moved {
         menu.append(&MenuItem::with_id(app, "reset-position", "Reset popup position", true, None::<&str>)?)?;
     }

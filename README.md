@@ -1,7 +1,7 @@
 # Claude Companion
 
-A menu bar companion for Claude Code. A little ghost in your menu bar shows what Claude
-is up to: white with no sessions, blue when connected, a bouncing purple while working,
+A menu bar companion for Claude Code and OpenAI's Codex CLI. A little ghost in your menu bar shows what they're
+up to: white with no sessions, blue when connected, a bouncing purple while working,
 orange with a badge when it needs your approval, and green when a task finishes. When a session needs permission, a popup appears in the corner with
 **Allow**, **Deny** or **Go to terminal**, so you can answer without hunting for the tab.
 
@@ -11,9 +11,11 @@ target for now (see [Platform status](#platform-status)).
 ## How it works
 
 ```
-Claude Code ──hook──▶ ~/.claude-companion/hook.sh ──POST──▶ 127.0.0.1:47823 (app)
-            ◀─stdout── decision JSON (or nothing) ◀──────── popup answer
+Claude Code / Codex ──hook──▶ ~/.claude-companion/hook.sh ──POST──▶ 127.0.0.1:47823 (app)
+                    ◀─stdout── decision JSON (or nothing) ◀──────── popup answer
 ```
+
+Codex works the same way, with a few differences listed [below](#codex).
 
 - The app registers a hook script for `SessionStart`, `UserPromptSubmit`, `PreToolUse`,
   `PostToolUse`, `PermissionRequest`, `Notification`, `Stop` and `SessionEnd`.
@@ -60,6 +62,31 @@ Claude Code ──hook──▶ ~/.claude-companion/hook.sh ──POST──▶ 
   exiting, even if the tab was killed without a `SessionEnd`. Each entry names the app it runs
   in, so a session still running in an IDE tab is easy to spot.
 
+### Codex
+
+- The hooks go in `~/.codex/hooks.json` (and the `hooks.json` of any other `CODEX_HOME` a running
+  process uses), after any hooks you already have there: `SessionStart`, `UserPromptSubmit`,
+  `PreToolUse`, `PostToolUse`, `PermissionRequest`, `Stop`, `Interrupt` and `SessionEnd`.
+- Codex won't run new hooks until you trust them. The next time you start Codex it says
+  **Hooks need review**; pick **Trust all and continue** (or review them with `/hooks`).
+  Start a new Codex session to pick them up.
+- Codex sessions come from hooks only (there's no session file to read), so one shows up once it
+  fires its first hook. Headless `codex exec` runs are left out, going by their transcript.
+- The popup shows shell commands, file patches (the first file's changes), MCP calls and
+  `request_user_input` questions.
+- **Deny** tells Codex the request was denied, and it carries on with the turn. Codex can't be
+  told to stop from a hook; answering **No, and tell Codex what to do differently** in its own
+  prompt does that.
+- Codex runs the threads of every Codex TUI in one shared background server (`codex app-server`),
+  and its hooks run there, not in your tab. So the app works out the tab itself: the Codex TUI
+  started as `codex resume <thread id>`, or else the only Codex TUI in that directory. With
+  several Codex TUIs open in the same directory it may not be able to tell. Then **Allow** and
+  **Deny** still work, but **Open <terminal>** does nothing and you get popups even in that tab.
+  Threads from Codex's IDE extension or desktop app go through the same server, so they show up
+  too, without a tab.
+- Once a Codex prompt has gone to the terminal (you were in the tab, or picked **Open**), it stays
+  there: there's no popup when you leave the tab with it unanswered.
+
 ## Setup
 
 ```sh
@@ -85,11 +112,15 @@ open "/Applications/Claude Companion.app"
   needs a Developer ID signature and notarization.
 
 On first launch the app installs its hooks automatically. After that, the menu offers
-**Remove Claude Code hooks** and **Install Claude Code hooks**.
+**Remove Claude Code and Codex hooks** and **Install Claude Code and Codex hooks**
+(just "Claude Code" when Codex isn't installed).
 
-- This adds entries to `~/.claude/settings.json`. Your existing hooks are left alone,
-  and a backup is saved as `settings.json.companion-bak`.
-- Running sessions pick up the hooks without a restart.
+- This adds entries to `~/.claude/settings.json` and, if you use Codex, `~/.codex/hooks.json`.
+  Your existing hooks are left alone, and a backup is saved as `settings.json.companion-bak`
+  (`hooks.json.companion-bak`).
+- Running Claude Code sessions pick up the hooks without a restart. Codex needs a new session,
+  and asks you to trust the hooks first (see [Codex](#codex)).
+- Upgrading from a version without Codex support adds the Codex hooks on the next launch.
 - To see what the app knows, run `curl 127.0.0.1:47823/sessions`.
 
 The first time you use **Go to terminal** with iTerm2 or Terminal.app, macOS asks
@@ -107,9 +138,14 @@ scripts/simulate.sh stop
 scripts/simulate.sh end
 ```
 
+Put `AGENT=codex` in front to send them the way Codex does, and try `scripts/simulate.sh patch`
+for a Codex file patch.
+
 ## Troubleshooting
 
-- **The icon stays white while Claude is running.** The hooks aren't installed, or the session started before they were. Pick *Install Claude Code hooks* from the tray menu, then start a new Claude session.
+- **The icon stays white while Claude is running.** The hooks aren't installed, or the session started before they were. Pick *Install … hooks* from the tray menu, then start a new Claude session.
+- **Codex sessions don't show up.** Codex only runs hooks you've trusted. Start a new Codex session and pick *Trust all and continue* when it says *Hooks need review*, or trust them from `/hooks`.
+- **"Open <terminal>" does nothing for a Codex session.** The app couldn't tell which tab it's in, usually because several Codex TUIs are open in the same directory. See [Codex](#codex).
 - **Allow/Deny doesn't type into the terminal.** macOS asks once for permission to control Terminal or iTerm. If you clicked *Don't Allow*, turn it back on in System Settings → Privacy & Security → Automation.
 - **The popup opens off to the side.** It reopens wherever you last dragged it. Use *Reset popup position* in the tray menu to put it back in the top-right corner.
 - **A session you closed is still in the menu.** Its Claude process is still running. Check the app named next to it; IDE terminals often keep running after their panel is hidden.
@@ -133,7 +169,7 @@ scripts/simulate.sh end
 - `src-tauri/src/placement.rs`: where the popup opens, and remembering where you dragged it
 - `src-tauri/src/panel.rs`: macOS only; makes the popup float over every Space and full-screen app
 - `src-tauri/src/login.rs`: the Start at Login toggle
-- `src-tauri/src/focus.rs`: finding the Claude process and its terminal tab
-- `src-tauri/src/hooks_install.rs`: installs and removes hooks in `~/.claude/settings.json`
+- `src-tauri/src/focus.rs`: finding the Claude or Codex process and its terminal tab
+- `src-tauri/src/hooks_install.rs`: installs and removes hooks in `~/.claude/settings.json` and `~/.codex/hooks.json`
 - `ui/`: the popup (plain HTML/CSS/JS, no bundler)
 - `scripts/gen-icons.mjs`: draws the ghost icons as SVG and renders them to PNG (`npm run icons` also rebuilds the bundle icons)

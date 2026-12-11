@@ -2,11 +2,11 @@
 //! which Claude Code keeps up to date with each session's status. This picks
 //! up sessions that started before the app (or haven't fired a hook yet).
 //! The file format is undocumented, so everything here is best-effort; hooks
-//! still drive the permission popups.
+//! still drive the permission popups. Codex sessions come from hooks alone.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Mutex;
@@ -19,7 +19,7 @@ use tauri::{AppHandle, Manager};
 use crate::focus;
 use crate::hooks_install;
 use crate::server;
-use crate::state::{now_ms, AppState, Decision, Inner, Session, Status, Terminal};
+use crate::state::{now_ms, Agent, AppState, Decision, Inner, Session, Status, Terminal};
 use crate::ui;
 
 const SCAN_EVERY: Duration = Duration::from_secs(2);
@@ -51,6 +51,8 @@ struct SessionFile {
 
 /// Config dirs seen so far: ~/.claude plus any `CLAUDE_CONFIG_DIR` a running process uses.
 static CONFIG_DIRS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// Codex homes seen so far: ~/.codex once Codex has made it, plus any `CODEX_HOME` in use.
+static CODEX_HOMES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 pub fn spawn(app: AppHandle) {
     std::thread::spawn(move || loop {
@@ -69,8 +71,23 @@ pub fn config_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Picks up config dirs from running processes' environments (own processes only),
-/// and gives a newly seen one the same hooks ~/.claude has.
+/// Every Codex home in use. Empty when Codex isn't installed.
+pub fn codex_homes() -> Vec<PathBuf> {
+    let mut homes = CODEX_HOMES.lock().unwrap().clone();
+    if homes.is_empty() {
+        homes.extend(default_codex_home());
+    }
+    homes
+}
+
+fn default_codex_home() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join(".codex")).filter(|d| d.is_dir())
+}
+
+/// Picks up config dirs and Codex homes from running processes' environments
+/// (own processes only), and gives a newly seen one the same hooks ~/.claude has.
+/// Every Codex home is new on the first scan, which also brings the hooks a
+/// version without Codex support left behind up to date.
 fn update_config_dirs() {
     let Some(default) = dirs::home_dir().map(|h| h.join(".claude")) else { return };
     let env = Command::new("ps")
@@ -78,29 +95,39 @@ fn update_config_dirs() {
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default();
-    // shortcut: a CLAUDE_CONFIG_DIR containing spaces isn't recognised; parse `ps -E` properly if one ever does.
-    let mut found: Vec<PathBuf> = env
-        .split_whitespace()
-        .filter_map(|kv| kv.strip_prefix("CLAUDE_CONFIG_DIR="))
-        .map(PathBuf::from)
-        .filter(|d| d.is_absolute() && d.is_dir() && *d != default)
-        .collect();
-    found.sort();
-    found.dedup();
-    let new: Vec<PathBuf> = {
+    // shortcut: a dir containing spaces isn't recognised; parse `ps -E` properly if one ever does.
+    let from_env = |var: &str| -> Vec<PathBuf> {
+        env.split_whitespace()
+            .filter_map(|kv| kv.strip_prefix(var)?.strip_prefix('='))
+            .map(PathBuf::from)
+            .filter(|d| d.is_absolute() && d.is_dir())
+            .collect()
+    };
+    // Adds the dirs `known` doesn't have yet, returning those.
+    let remember = |known: &Mutex<Vec<PathBuf>>, mut found: Vec<PathBuf>| -> Vec<PathBuf> {
+        found.sort();
+        found.dedup();
+        let mut known = known.lock().unwrap();
+        found.retain(|d| !known.contains(d));
+        known.extend(found.iter().cloned());
+        found
+    };
+    {
+        // ~/.claude comes first, and its hooks are the ones the others copy.
         let mut dirs = CONFIG_DIRS.lock().unwrap();
         if dirs.is_empty() {
             dirs.push(default);
         }
-        let new: Vec<PathBuf> = found.into_iter().filter(|d| !dirs.contains(d)).collect();
-        dirs.extend(new.iter().cloned());
-        new
-    };
-    if !new.is_empty() && hooks_install::is_installed() {
-        for dir in new {
-            if let Err(e) = hooks_install::install_into(&dir) {
-                eprintln!("claude-companion: couldn't add hooks to {}: {e}", dir.display());
-            }
+    }
+    let new_claude = remember(&CONFIG_DIRS, from_env("CLAUDE_CONFIG_DIR"));
+    let new_codex = remember(&CODEX_HOMES, from_env("CODEX_HOME").into_iter().chain(default_codex_home()).collect());
+    if (new_claude.is_empty() && new_codex.is_empty()) || !hooks_install::is_installed() {
+        return;
+    }
+    let new = new_claude.into_iter().map(|d| (d, Agent::Claude)).chain(new_codex.into_iter().map(|d| (d, Agent::Codex)));
+    for (dir, agent) in new {
+        if let Err(e) = hooks_install::install_into(&dir, agent) {
+            eprintln!("claude-companion: couldn't add hooks to {}: {e}", dir.display());
         }
     }
 }
@@ -187,6 +214,7 @@ fn scan(app: &AppHandle) {
         let Some(idx) = idx else {
             inner.sessions.push(Session {
                 id: f.session_id.clone(),
+                agent: Agent::Claude,
                 cwd: f.cwd.clone(),
                 name: f.name.clone(),
                 quiet: false,
@@ -194,6 +222,8 @@ fn scan(app: &AppHandle) {
                 last_prompt: None,
                 injected: false,
                 last_seen: 0,
+                resolved_at: now_ms(),
+                interactive: true,
                 status: file_status,
                 since: now_ms(),
                 terminal: terminal.unwrap_or_else(|| Terminal { claude_pid: Some(f.pid), ..Default::default() }),
@@ -259,9 +289,13 @@ fn scan(app: &AppHandle) {
     let before = inner.pending.len();
     inner.pending.retain(|p| !stale.contains(&p.view.id));
     changed |= inner.pending.len() != before;
+    // Codex has no session file to say it's still waiting once its prompt is in
+    // the terminal (an approved command shows as waiting until it finishes), so
+    // only Claude Code sessions get this popup.
     let to_announce: Vec<(String, String, Terminal)> = inner
         .sessions
         .iter()
+        .filter(|s| s.agent == Agent::Claude)
         .filter(|s| s.status == Status::Waiting && !s.quiet && !inner.has_pending_for(&s.id))
         .map(|s| (s.id.clone(), s.cwd.clone(), s.terminal.clone()))
         .collect();
@@ -349,6 +383,36 @@ fn last_tool_call(cwd: &str, session_id: &str) -> Option<(String, Value)> {
     })
 }
 
+/// The `session_meta` a Codex transcript starts with: who started the thread.
+/// None while the transcript doesn't exist yet (Codex writes it once the first
+/// turn gets going), and Null if it doesn't start that way.
+pub fn codex_session_meta(transcript: &str) -> Option<Value> {
+    if transcript.is_empty() {
+        return None;
+    }
+    let mut line = String::new();
+    // The first line carries Codex's whole system prompt; cap it anyway.
+    BufReader::new(File::open(transcript).ok()?).take(4 << 20).read_line(&mut line).ok()?;
+    let entry: Value = serde_json::from_str(&line).ok()?;
+    Some(if entry["type"] == "session_meta" { entry["payload"].clone() } else { Value::Null })
+}
+
+/// A headless run: `codex exec`, Codex as an MCP server, or a subagent.
+pub fn is_headless_meta(meta: &Value) -> bool {
+    let headless_source = match &meta["source"] {
+        Value::String(s) => s == "exec" || s == "mcp",
+        Value::Null => false,
+        // {"subagent": ...}
+        _ => true,
+    };
+    meta["originator"] == "codex_exec" || headless_source
+}
+
+/// Started from the Codex TUI, rather than its IDE extension or desktop app.
+pub fn is_tui_meta(meta: &Value) -> bool {
+    meta["originator"] == "codex-tui"
+}
+
 /// The user's last prompt and Claude's last reply in a session's transcript.
 pub fn last_exchange(cwd: &str, session_id: &str) -> (Option<String>, Option<String>) {
     transcript_tail(cwd, session_id).map(|tail| exchange_in(&tail)).unwrap_or_default()
@@ -424,6 +488,29 @@ mod tests {
             exchange_in(&tail),
             (Some("Add a dark mode toggle".into()), Some("Added it to Settings.".into()))
         );
+    }
+
+    #[test]
+    fn tells_codex_tui_threads_from_headless_ones() {
+        let meta = |json: &str| is_headless_meta(&serde_json::from_str(json).unwrap());
+        assert!(!meta(r#"{"originator":"codex-tui","source":"cli"}"#));
+        assert!(!meta(r#"{"originator":"codex-tui","source":"vscode"}"#));
+        assert!(meta(r#"{"originator":"codex_exec","source":"exec"}"#));
+        assert!(meta(r#"{"originator":"codex-tui","source":{"subagent":"review"}}"#));
+    }
+
+    #[test]
+    fn reads_the_codex_transcript_header() {
+        let dir = std::env::temp_dir().join(format!("cc-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout.jsonl");
+        let header = r#"{"type":"session_meta","payload":{"originator":"codex-tui","source":"vscode"}}"#;
+        fs::write(&path, format!("{header}\n{{\"type\":\"response_item\"}}\n")).unwrap();
+        let meta = codex_session_meta(path.to_str().unwrap()).unwrap();
+        assert!(is_tui_meta(&meta) && !is_headless_meta(&meta));
+        assert_eq!(codex_session_meta(dir.join("missing.jsonl").to_str().unwrap()), None);
+        assert_eq!(codex_session_meta(""), None);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
