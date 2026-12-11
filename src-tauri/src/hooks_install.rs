@@ -80,10 +80,12 @@ fn script_body() -> String {
 # Claude Companion hook: forwards the Claude Code or Codex hook event (JSON on
 # stdin) to the menu bar app and prints its reply (a permission decision, or
 # nothing). The first argument names the agent; Claude Code's hooks pass none.
+# Claude Code's entrypoint says whether it runs in a terminal or for some app.
 # When the app isn't running, curl fails fast and the agent carries on.
 curl -sf --max-time 590 -X POST \
   -H 'Content-Type: application/json' \
   -H "X-CC-Agent: ${{1:-claude}}" \
+  -H "X-CC-Entrypoint: ${{CLAUDE_CODE_ENTRYPOINT:-}}" \
   -H "X-CC-PID: $PPID" \
   -H "X-CC-Term: ${{TERM_PROGRAM:-}}" \
   -H "X-CC-Bundle: ${{__CFBundleIdentifier:-}}" \

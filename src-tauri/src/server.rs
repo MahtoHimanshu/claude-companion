@@ -98,10 +98,7 @@ async fn hook(State(app): State<AppHandle>, headers: HeaderMap, body: String) ->
 
     if name == "SessionEnd" {
         let state = app.state::<AppState>();
-        let mut inner = state.0.lock().unwrap();
-        inner.sessions.retain(|s| s.id != session_id);
-        inner.pending.retain(|p| p.view.session_id != session_id);
-        drop(inner);
+        state.0.lock().unwrap().forget(&session_id);
         ui::refresh(&app);
         return Ok(empty());
     }
@@ -117,6 +114,9 @@ async fn hook(State(app): State<AppHandle>, headers: HeaderMap, body: String) ->
     if !tracked {
         return Ok(empty());
     }
+    // A Codex thread may still turn out to belong to another app once its
+    // transcript appears; until then it gets no popups.
+    let confirmed = app.state::<AppState>().0.lock().unwrap().session(&session_id).is_some_and(|s| s.interactive);
     // Notification fires when the terminal shows its own prompt, so it doesn't count.
     if name != "PermissionRequest" && name != "Notification" {
         clear_terminal_popups(&app, &session_id);
@@ -157,7 +157,7 @@ async fn hook(State(app): State<AppHandle>, headers: HeaderMap, body: String) ->
     }
     if let Some(status) = status {
         let was_working = set_status(&app, &session_id, status) == Some(Status::Working);
-        if status == Status::Done && was_working {
+        if status == Status::Done && was_working && confirmed {
             let reply = str_field(&event, "last_assistant_message");
             let (app, session_id) = (app.clone(), session_id.clone());
             // Shells out (osascript, ps) and reads the transcript: keep it off the async workers.
@@ -170,12 +170,12 @@ async fn hook(State(app): State<AppHandle>, headers: HeaderMap, body: String) ->
     // PreToolUse fires in every permission mode; PermissionRequest doesn't
     // (auto mode skips it), so the popup comes from PreToolUse alone.
     if asking {
-        if !in_front(&app, &session_id).await {
+        if confirmed && !in_front(&app, &session_id).await {
             add_pending(&app, "question", &session_id, &cwd, tool_name, tool_input, None);
         }
         return Ok(empty());
     }
-    if name != "PermissionRequest" || is_question(&tool_name) {
+    if name != "PermissionRequest" || is_question(&tool_name) || !confirmed {
         return Ok(empty());
     }
 
@@ -359,6 +359,13 @@ fn track_session(
     pid: String,
 ) -> bool {
     let state = app.state::<AppState>();
+    // Claude Code run for some app (an Agent SDK web UI, claude.ai, Claude
+    // Desktop, ...) asks you in that app's window, so leave it alone. Codex's
+    // hooks may carry this too, from whatever started Codex: ignore it there.
+    if agent == Agent::Claude && !discover::is_terminal_entrypoint(header(headers, "x-cc-entrypoint").as_deref()) {
+        state.0.lock().unwrap().forget(session_id);
+        return false;
+    }
     let (needs_resolve, interactive, launch_dir, taken) = {
         let mut inner = state.0.lock().unwrap();
         let now = now_ms();
@@ -383,7 +390,8 @@ fn track_session(
                     injected: false,
                     last_seen: now,
                     resolved_at: now,
-                    // Claude Code's headless runs show in their process; Codex's in their transcript.
+                    // Whether Claude Code runs in a terminal shows in its process;
+                    // Codex's in its transcript.
                     interactive: agent == Agent::Claude,
                     status: Status::Idle,
                     since: now,
@@ -421,8 +429,8 @@ fn track_session(
     if !interactive {
         let mut inner = state.0.lock().unwrap();
         match &meta {
-            Some(meta) if discover::is_headless_meta(meta) => {
-                inner.sessions.retain(|s| s.id != session_id);
+            Some(meta) if !discover::is_tui_meta(meta) => {
+                inner.forget(session_id);
                 return false;
             }
             Some(_) => {
@@ -436,7 +444,8 @@ fn track_session(
     if !needs_resolve {
         return true;
     }
-    let from_tui = meta.as_ref().map(discover::is_tui_meta);
+    // Any thread whose transcript says otherwise was dropped above.
+    let from_tui = meta.is_some();
     let place = match pid.trim().parse::<u32>() {
         Ok(pid) => locate(agent, pid, session_id, &launch_dir, &taken, from_tui),
         Err(_) => Place::Unknown,
@@ -445,7 +454,7 @@ fn track_session(
         Place::Process { pid, tty, terminal } => (pid, tty, terminal),
         Place::Unknown => return true,
         Place::Headless => {
-            state.0.lock().unwrap().sessions.retain(|s| s.id != session_id);
+            state.0.lock().unwrap().forget(session_id);
             return false;
         }
     };
@@ -475,14 +484,14 @@ enum Place {
     /// The agent's process in the tab, with the tab's details when the hook's
     /// own headers can't be trusted for them.
     Process { pid: u32, tty: Option<String>, terminal: Option<Terminal> },
-    /// A headless `claude -p` run.
+    /// Claude Code run for some app rather than in a terminal (`claude -p`, an Agent SDK app, ...).
     Headless,
     Unknown,
 }
 
 /// Finds the process a session runs in, starting from the hook script's parent.
-/// `from_tui` says whether a Codex thread was started from the Codex TUI, once its transcript does.
-fn locate(agent: Agent, hook_pid: u32, session_id: &str, cwd: &str, taken: &[u32], from_tui: Option<bool>) -> Place {
+/// `from_tui`: a Codex thread's transcript says it's from the Codex TUI.
+fn locate(agent: Agent, hook_pid: u32, session_id: &str, cwd: &str, taken: &[u32], from_tui: bool) -> Place {
     let Some((pid, tty)) = focus::resolve_claude_process(hook_pid) else { return Place::Unknown };
     let codex_tui = |pid: u32| {
         let terminal = focus::process_terminal(pid);
@@ -491,13 +500,12 @@ fn locate(agent: Agent, hook_pid: u32, session_id: &str, cwd: &str, taken: &[u32
     match agent {
         Agent::Claude if discover::is_headless(pid) => Place::Headless,
         Agent::Claude => Place::Process { pid, tty, terminal: None },
-        // One background server runs the threads of every Codex TUI (and of its
-        // IDE extension and desktop app), so the hook came from there rather than
-        // from the tab: work out which TUI it is.
-        Agent::Codex if focus::is_codex_server(pid) => match from_tui {
-            Some(false) => Place::Unknown,
-            _ => focus::find_codex_tui(session_id, cwd, taken, from_tui == Some(true)).map_or(Place::Unknown, codex_tui),
-        },
+        // One background server runs the threads of every Codex TUI (and of
+        // Codex's other apps), so the hook came from there rather than from the
+        // tab: work out which TUI it is.
+        Agent::Codex if focus::is_codex_server(pid) => {
+            focus::find_codex_tui(session_id, cwd, taken, from_tui).map_or(Place::Unknown, codex_tui)
+        }
         // A Codex TUI running its own server (`codex exec` too, until its transcript gives it away).
         Agent::Codex => codex_tui(pid),
     }

@@ -162,6 +162,12 @@ impl Inner {
         self.pending.iter().filter(|p| p.view.kind != "done").count()
     }
 
+    /// Drops a session and its popups.
+    pub fn forget(&mut self, session_id: &str) {
+        self.sessions.retain(|s| s.id != session_id);
+        self.pending.retain(|p| p.view.session_id != session_id);
+    }
+
     pub fn has_pending_for(&self, session_id: &str) -> bool {
         self.pending.iter().any(|p| p.view.session_id == session_id)
     }

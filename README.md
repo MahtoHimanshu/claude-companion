@@ -21,6 +21,12 @@ Codex works the same way, with a few differences listed [below](#codex).
   `PostToolUse`, `PermissionRequest`, `Notification`, `Stop` and `SessionEnd`.
 - Sessions using another config dir (`CLAUDE_CONFIG_DIR`, e.g. `~/.claude-personal`) work too:
   the app spots the dir from running processes and adds its hooks there as well.
+- Only sessions you run in a terminal (including an IDE's terminal) count. When an app runs
+  Claude Code or Codex for you (a web UI built on the Agent SDK, claude.ai or ChatGPT, Claude
+  Desktop, the Codex app, an IDE extension's chat panel, `claude -p`), it asks you in its own
+  window, so the app leaves those sessions alone: no tray entry and no popups. Claude Code says
+  which kind a session is in its `CLAUDE_CODE_ENTRYPOINT` (`cli` for a terminal); Codex in the
+  transcript's `originator` (`codex-tui`).
 - Running sessions are discovered from `~/.claude/sessions/<pid>.json`, which Claude Code
   keeps updated with each session's status. This finds sessions started before the app, in any
   terminal or IDE. Hook events update status faster, and together they drive the tray ghost
@@ -71,7 +77,10 @@ Codex works the same way, with a few differences listed [below](#codex).
   **Hooks need review**; pick **Trust all and continue** (or review them with `/hooks`).
   Start a new Codex session to pick them up.
 - Codex sessions come from hooks only (there's no session file to read), so one shows up once it
-  fires its first hook. Headless `codex exec` runs are left out, going by their transcript.
+  fires its first hook. Only threads started in the Codex TUI count, going by their transcript;
+  `codex exec` runs and threads from Codex's IDE extension, its desktop app or ChatGPT are left
+  out. Codex writes the transcript once the first turn gets going, so until then a new thread
+  shows in the tray but gets no popups.
 - The popup shows shell commands, file patches (the first file's changes), MCP calls and
   `request_user_input` questions.
 - **Deny** tells Codex the request was denied, and it carries on with the turn. Codex can't be
@@ -82,8 +91,6 @@ Codex works the same way, with a few differences listed [below](#codex).
   started as `codex resume <thread id>`, or else the only Codex TUI in that directory. With
   several Codex TUIs open in the same directory it may not be able to tell. Then **Allow** and
   **Deny** still work, but **Open <terminal>** does nothing and you get popups even in that tab.
-  Threads from Codex's IDE extension or desktop app go through the same server, so they show up
-  too, without a tab.
 - Once a Codex prompt has gone to the terminal (you were in the tab, or picked **Open**), it stays
   there: there's no popup when you leave the tab with it unanswered.
 

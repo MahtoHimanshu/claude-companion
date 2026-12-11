@@ -47,6 +47,8 @@ struct SessionFile {
     /// Pre-started background sessions nobody has used yet.
     #[serde(default)]
     spare: bool,
+    /// How the session was started: see `is_terminal_entrypoint`.
+    entrypoint: Option<String>,
 }
 
 /// Config dirs seen so far: ~/.claude plus any `CLAUDE_CONFIG_DIR` a running process uses.
@@ -140,12 +142,22 @@ fn session_file(pid: u32) -> Option<SessionFile> {
     })
 }
 
-/// Skip headless `claude -p` runs, unused background spares and leftovers from exited sessions.
+/// Skip sessions run for some app (see `is_terminal_entrypoint`), unused
+/// background spares and leftovers from exited sessions.
 fn is_listed(f: &SessionFile) -> bool {
-    matches!(f.kind.as_str(), "" | "interactive") || (f.kind == "bg" && !f.spare)
+    is_terminal_entrypoint(f.entrypoint.as_deref())
+        && (matches!(f.kind.as_str(), "" | "interactive") || (f.kind == "bg" && !f.spare))
 }
 
-/// Whether this Claude process is a headless run (its session file says so).
+/// Whether Claude Code was started in a terminal (`cli`; older versions don't
+/// say). Anything else runs for some app that asks you in its own window:
+/// Agent SDK apps such as a web UI, `claude -p` (`sdk-*`), claude.ai and the
+/// Claude mobile app (`remote*`), Claude Desktop, the VS Code extension.
+pub fn is_terminal_entrypoint(entrypoint: Option<&str>) -> bool {
+    matches!(entrypoint, None | Some("" | "cli"))
+}
+
+/// Whether this Claude process doesn't run in a terminal (its session file says so).
 pub fn is_headless(pid: u32) -> bool {
     session_file(pid).is_some_and(|f| !is_listed(&f))
 }
@@ -398,7 +410,7 @@ pub fn codex_session_meta(transcript: &str) -> Option<Value> {
 }
 
 /// A headless run: `codex exec`, Codex as an MCP server, or a subagent.
-pub fn is_headless_meta(meta: &Value) -> bool {
+fn is_headless_meta(meta: &Value) -> bool {
     let headless_source = match &meta["source"] {
         Value::String(s) => s == "exec" || s == "mcp",
         Value::Null => false,
@@ -408,9 +420,11 @@ pub fn is_headless_meta(meta: &Value) -> bool {
     meta["originator"] == "codex_exec" || headless_source
 }
 
-/// Started from the Codex TUI, rather than its IDE extension or desktop app.
+/// A thread you run in the Codex TUI. Threads from Codex's IDE extension, its
+/// desktop app, ChatGPT (remote control) or another app using Codex ask you in
+/// that app's own window, and headless ones don't ask at all.
 pub fn is_tui_meta(meta: &Value) -> bool {
-    meta["originator"] == "codex-tui"
+    meta["originator"] == "codex-tui" && !is_headless_meta(meta)
 }
 
 /// The user's last prompt and Claude's last reply in a session's transcript.
@@ -491,12 +505,40 @@ mod tests {
     }
 
     #[test]
-    fn tells_codex_tui_threads_from_headless_ones() {
-        let meta = |json: &str| is_headless_meta(&serde_json::from_str(json).unwrap());
-        assert!(!meta(r#"{"originator":"codex-tui","source":"cli"}"#));
-        assert!(!meta(r#"{"originator":"codex-tui","source":"vscode"}"#));
-        assert!(meta(r#"{"originator":"codex_exec","source":"exec"}"#));
-        assert!(meta(r#"{"originator":"codex-tui","source":{"subagent":"review"}}"#));
+    fn tells_codex_tui_threads_from_other_ones() {
+        let tui = |json: &str| is_tui_meta(&serde_json::from_str(json).unwrap());
+        assert!(tui(r#"{"originator":"codex-tui","source":"cli"}"#));
+        // TUI threads run by Codex's shared server.
+        assert!(tui(r#"{"originator":"codex-tui","source":"vscode"}"#));
+        assert!(!tui(r#"{"originator":"codex_vscode","source":"vscode"}"#));
+        assert!(!tui(r#"{"originator":"codex_exec","source":"exec"}"#));
+        assert!(!tui(r#"{"originator":"codex-tui","source":{"subagent":"review"}}"#));
+        assert!(!tui(&Value::Null.to_string()));
+    }
+
+    #[test]
+    fn lists_only_sessions_run_in_a_terminal() {
+        let file = |kind: &str, entrypoint: Option<&str>| SessionFile {
+            pid: 1,
+            session_id: "s".into(),
+            cwd: "/repo".into(),
+            kind: kind.into(),
+            name: None,
+            status: None,
+            waiting_for: None,
+            status_updated_at: None,
+            job_id: None,
+            parked_job_id: None,
+            spare: false,
+            entrypoint: entrypoint.map(str::to_string),
+        };
+        assert!(is_listed(&file("interactive", Some("cli"))));
+        assert!(is_listed(&file("interactive", None)));
+        assert!(is_listed(&file("bg", Some("cli"))));
+        // An Agent SDK app (e.g. a web UI) driving Claude Code.
+        assert!(!is_listed(&file("interactive", Some("sdk-py"))));
+        assert!(!is_listed(&file("interactive", Some("claude-desktop"))));
+        assert!(!is_listed(&file("interactive", Some("remote_mobile"))));
     }
 
     #[test]
@@ -507,7 +549,7 @@ mod tests {
         let header = r#"{"type":"session_meta","payload":{"originator":"codex-tui","source":"vscode"}}"#;
         fs::write(&path, format!("{header}\n{{\"type\":\"response_item\"}}\n")).unwrap();
         let meta = codex_session_meta(path.to_str().unwrap()).unwrap();
-        assert!(is_tui_meta(&meta) && !is_headless_meta(&meta));
+        assert!(is_tui_meta(&meta));
         assert_eq!(codex_session_meta(dir.join("missing.jsonl").to_str().unwrap()), None);
         assert_eq!(codex_session_meta(""), None);
         fs::remove_dir_all(&dir).unwrap();
